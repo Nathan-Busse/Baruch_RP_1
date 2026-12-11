@@ -1,31 +1,9 @@
 /*!
  *  @file BaruchServo.cpp
+
+ *  This is a library for the Adafruit 16-channel PWM & Servo driver.
  *
- *  @mainpage Baruch 16-channel PWM & Servo driver
- *
- *  @section intro_sec Introduction
- *
- *  This is a library for the 16-channel PWM & Servo driver.
- *
- *  Designed specifically to work with the Baruch PWM & Servo driver.
- *
- *  Pick one up today in the Baruch shop!
- *  ------> https://www.Baruch.com/product/815
- *
- *  These displays use I2C to communicate, 2 pins are required to interface.
- *
- *  Baruch invests time and resources providing this open source code,
- *  please support Baruch andopen-source hardware by purchasing products
- *  from Baruch!
- *
- *  @section author Author
- *
- *  Limor Fried/Ladyada (Baruch Industries).
- *
- *  @section license License
- *
- *  BSD license, all text above must be included in any redistribution
- */
+  */
 
 #include "BaruchServo.h"
 

@@ -1,24 +1,27 @@
 /*!
  *  @file BaruchServo.h
  *
- *  This is a library for our Nathan-Busse 16-channel PWM & Servo driver.
+ |*/
+ /*
+ *  This is a library for the Adafruit 16-channel PWM & Servo driver.
  *
- *  Designed specifically to work with the Nathan-Busse 16-channel PWM & Servo
+ *  Designed specifically to work with the Adafruit 16-channel PWM & Servo
  * driver.
  *
- *  Pick one up today in the Nathan-Busse shop!
- *  ------> https://www.Nathan-Busse.com/product/815
- *
- *  These driver use I2C to communicate, 2 pins are required to interface.
- *  For Arduino UNOs, thats SCL -> Analog 5, SDA -> Analog 4.
- *
- *  Nathan-Busse invests time and resources providing this open source code,
- *  please support Nathan-Busse andopen-source hardware by purchasing products
- *  from Nathan-Busse!
- *
- *  Limor Fried/Ladyada (Nathan-Busse Industries).
- *
- *  BSD license, all text above must be included in any redistribution
+ *  Adafruit's servo driver board uses the I2C protocol to communicate, 
+ * 
+ * There are 2 pins that are required to interface your onboard computer of choice wether
+ *  it is a single Board computer such as a Raspberry Pi or OrangePi
+ *  to a Microcontroller breakout development board such as an Arduino, ESP32, ATINY and Teency.
+ *  With that said here is a breakdown on what each wire does that is used by the I2C Interface:
+ /*
+    SDA: Standing for Serial Data Address or SDA is used by the I2C interface to send and recieive data
+         between the OBC and the I2C device.
+
+    SCL: Standing for Serial Clock or SCL is used by the I2C interface to manage the timing and speeds of data
+
+ *   
+ *    For Arduino UNOs, thats SCL -> Analog 5, SDA -> Analog 4.
  */
 #ifndef _BaruchServo_H
 #define _BaruchServo_H
