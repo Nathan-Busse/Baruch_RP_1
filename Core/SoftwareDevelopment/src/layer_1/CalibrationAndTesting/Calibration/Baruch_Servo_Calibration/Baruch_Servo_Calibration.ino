@@ -1,168 +1,337 @@
 /*
- * Baruch Quadruped – Servo Horn Calibration (Nathan-Busse Library)
- *
- * Uses the standard BaruchServo library.
- * Two PCA9685 boards:
- *   Board 1 (0x40) -> Right‑Front (0-2) & Left‑Rear (3-5)
- *   Board 2 (0x41) -> Left‑Front (0-2) & Right‑Rear (3-5)
- *
- * Serial commands:
- *   list               – show all servo names and current angles
- *   all 90             – set ALL servos to 90°
- *   RF_coxa 93         – set Right‑Front coxa to 93°
- *   LF_femur 88        – set Left‑Front femur to 88°
- *   ...
+ * Baruch Quadruped - Servo Calibration
+ * All servos are OFF at power-up and after a reset.
+ *   zero <target>      make the cuBACK_LEFTent position read as 90 (stores a trim)
+ *   trim <target> -3   set the trim directly
+ *   save               write trims to EEPROM
+ *   reset              clear trims (then "save" to make it permanent)
+ *   speed 60           movement speed in deg/s (0 = instant)
+ *   off <target>       release servos (no holding torque)
+ *   list               show angles and trims
+ *   help               show commands
  */
 
 #include <Wire.h>
+#include <EEPROM.h>
 #include <BaruchServo.h>
 
 // ---------- USER CONFIGURATION ----------
-#define SERVO_FREQ    50        // Hz
-#define MIN_PULSE_US  500       // pulse width for   0°
-#define MAX_PULSE_US  2500      // pulse width for 180°
+#define SERVO_FREQ     50      // Hz
+#define MIN_PULSE_US   500     // pulse width for   0 deg
+#define MAX_PULSE_US   2500    // pulse width for 180 deg
+#define MAX_TRIM       45.0f   // largest allowed trim, degrees
+#define DEFAULT_SPEED  60.0f   // deg/s
+#define EEPROM_MAGIC   0xBA51  // marks valid saved trims
 
-// Two boards with different I²C addresses
-BaruchServo pwm1 = BaruchServo(0x41);
-BaruchServo pwm2 = BaruchServo(0x40);
+#if defined(ESP32) || defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
+  #define EEPROM_NEEDS_COMMIT
+#endif
+BaruchServo pwm1 = BaruchServo(0x40);
 
-// ---------- SERVO NAME -> (board pointer, channel) MAPPING ----------
+// ---------- SERVO TABLE ----------
 struct ServoMapping {
-  const char* name;
-  BaruchServo* pwm;   // pointer to the board object
-  uint8_t channel;                // 0‑15
+  const char* name;      // format: LEG_joint
+  BaruchServo* pwm;
+  uint8_t channel;
 };
 
-ServoMapping servoMap[] = {
-  // ===== Board 1 (0x40) =====
-  {"RF_coxa",  &pwm1, 8},
-  {"RF_femur", &pwm1, 7},
-  {"RF_tibia", &pwm1, 6},
-
-  {"LR_coxa",  &pwm1, 9},
-  {"LR_femur", &pwm1, 10},
-  {"LR_tibia", &pwm1, 11},
-
-  // ===== Board 2 (0x41) =====
-  {"LF_coxa",  &pwm2, 9},
-  {"LF_femur", &pwm2, 10},
-  {"LF_tibia", &pwm2, 11},
-
-  {"RR_coxa",  &pwm2, 8},
-  {"RR_femur", &pwm2, 7},
-  {"RR_tibia", &pwm2, 6}
+const ServoMapping servoMap[] = {
+  {"FRONT_LEFT_coxa", &pwm1, 0},  {"FRONT_LEFT_femur", &pwm1, 1},  {"FRONT_LEFT_tibia", &pwm1, 2},
+  {"FRONT_RIGHT_coxa", &pwm1, 4},  {"FRONT_RIGHT_femur", &pwm1, 5},  {"FRONT_RIGHT_tibia", &pwm1, 6},
+  {"BACK_RIGHT_coxa", &pwm1, 8},  {"BACK_RIGHT_femur", &pwm1, 9},  {"BACK_RIGHT_tibia", &pwm1, 10},
+  {"BACK_LEFT_coxa", &pwm1, 12}, {"BACK_LEFT_femur", &pwm1, 13}, {"BACK_LEFT_tibia", &pwm1, 14}
 };
+const uint8_t NUM_SERVOS = sizeof(servoMap) / sizeof(servoMap[0]);
 
-const uint8_t numServos = sizeof(servoMap) / sizeof(servoMap[0]);
+// ---------- STATE ----------
+float cuBACK_LEFTentAngle[NUM_SERVOS];
+float targetAngle[NUM_SERVOS];
+float trimAngle[NUM_SERVOS];
+bool  active[NUM_SERVOS];
+float speedDps = DEFAULT_SPEED;
+unsigned long lastUpdate = 0;
+
+// ============================
+// Output
+uint16_t pulseFor(uint8_t i) {
+  float a = constrain(cuBACK_LEFTentAngle[i] + trimAngle[i], 0.0f, 180.0f);
+  return (uint16_t)(MIN_PULSE_US + a * (MAX_PULSE_US - MIN_PULSE_US) / 180.0f + 0.5f);
+}
+
+void writeServo(uint8_t i) {
+  servoMap[i].pwm->writeMicroseconds(servoMap[i].channel, pulseFor(i));
+}
+
+void releaseServo(uint8_t i) {
+  servoMap[i].pwm->setPWM(servoMap[i].channel, 0, 4096);  // full off
+  active[i] = false;
+  targetAngle[i] = cuBACK_LEFTentAngle[i];
+}
+
+void moveServo(uint8_t i, float angle) {
+  targetAngle[i] = constrain(angle, 0.0f, 180.0f);
+  // A released servo's real position is unknown, so it cannot be ramped
+  if (!active[i] || speedDps <= 0) {
+    cuBACK_LEFTentAngle[i] = targetAngle[i];
+    active[i] = true;
+    writeServo(i);
+  }
+}
+
+// Non-blocking ramp towards the targets
+void updateMotion() {
+  unsigned long now = millis();
+  if (now - lastUpdate < 20) return;
+  float step = speedDps * (now - lastUpdate) / 1000.0f;
+  lastUpdate = now;
+
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    float diff = targetAngle[i] - cuBACK_LEFTentAngle[i];
+    if (!active[i] || diff == 0) continue;
+    if (speedDps <= 0 || fabs(diff) <= step) cuBACK_LEFTentAngle[i] = targetAngle[i];
+    else cuBACK_LEFTentAngle[i] += (diff > 0) ? step : -step;
+    writeServo(i);
+  }
+}
+
+// ============================
+// Storage
+void loadTrims() {
+  uint16_t magic = 0;
+  EEPROM.get(0, magic);
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    float t = 0;
+    if (magic == EEPROM_MAGIC) EEPROM.get(2 + i * sizeof(float), t);
+    trimAngle[i] = (t >= -MAX_TRIM && t <= MAX_TRIM) ? t : 0;
+  }
+}
+
+void saveTrims() {
+  uint16_t magic = EEPROM_MAGIC;
+  EEPROM.put(0, magic);
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    EEPROM.put(2 + i * sizeof(float), trimAngle[i]);
+  }
+#ifdef EEPROM_NEEDS_COMMIT
+  if (!EEPROM.commit()) {
+    Serial.println(F("EEPROM save FAILED."));
+    return;
+  }
+#endif
+  Serial.println(F("Trims saved."));
+}
+
+// ============================
+// Printing
+void printServo(uint8_t i) {
+  Serial.print(servoMap[i].name);
+  Serial.print(F("\tch "));
+  Serial.print(servoMap[i].channel);
+  Serial.print(F("\tangle "));
+  if (active[i]) Serial.print(targetAngle[i], 1);
+  else Serial.print(F("--"));
+  Serial.print(F("\ttrim "));
+  Serial.print(trimAngle[i], 1);
+  if (!active[i]) Serial.print(F("\t(off)"));
+  Serial.println();
+}
+
+void printList() {
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) printServo(i);
+  Serial.print(F("Speed: "));
+  Serial.print(speedDps, 0);
+  Serial.println(F(" deg/s"));
+}
+
+void printHelp() {
+  Serial.println(F("\n<target> = FRONT_LEFT_coxa | FRONT_LEFT | femur | all"));
+  Serial.println(F("  <target> <angle>    move"));
+  Serial.println(F("  <target> +n | -n    nudge"));
+  Serial.println(F("  zero <target>       cuBACK_LEFTent position becomes 90"));
+  Serial.println(F("  trim <target> <n>   set trim"));
+  Serial.println(F("  off <target>        release"));
+  Serial.println(F("  speed <deg/s>       0 = instant"));
+  Serial.println(F("  save | reset | list | help"));
+}
+
+// ============================
+// Parsing
+bool matches(uint8_t i, const char* sel) {
+  const char* name = servoMap[i].name;
+  if (strcasecmp(sel, "all") == 0 || strcasecmp(sel, name) == 0) return true;
+  if (strlen(sel) == 2 && strncasecmp(sel, name, 2) == 0) return true;  // leg
+  return strcasecmp(sel, name + 3) == 0;                               // joint
+}
+
+bool isTarget(const char* sel) {
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (matches(i, sel)) return true;
+  }
+  return false;
+}
+
+// Strict number parsing: rejects "9o", "abc", "nan", etc.
+bool parseNumber(const char* s, float &out) {
+  if (s == NULL) return false;
+  char* end;
+  float v = strtod(s, &end);
+  if (end == s || *end != '\0' || !(v >= -360 && v <= 360)) return false;
+  out = v;
+  return true;
+}
+
+void handleCommand(char* line) {
+  char* a = strtok(line, " \t");
+  char* b = strtok(NULL, " \t");
+  char* c = strtok(NULL, " \t");
+  if (a == NULL) return;
+  if (strtok(NULL, " \t") != NULL) {
+    Serial.println(F("Too many words. Type help."));
+    return;
+  }
+  float value;
+
+  if (!b && strcasecmp(a, "list") == 0) { printList(); return; }
+  if (!b && strcasecmp(a, "help") == 0) { printHelp(); return; }
+  if (!b && strcasecmp(a, "save") == 0) { saveTrims(); return; }
+
+  if (!b && strcasecmp(a, "reset") == 0) {
+    for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+      trimAngle[i] = 0;
+      if (active[i]) writeServo(i);
+    }
+    Serial.println(F("Trims cleared (not yet saved)."));
+    return;
+  }
+
+  if (strcasecmp(a, "speed") == 0) {
+    if (!c && parseNumber(b, value) && value >= 0) {
+      speedDps = value;
+      Serial.print(F("Speed set to "));
+      Serial.println(speedDps, 0);
+    } else {
+      Serial.println(F("Usage: speed <deg/s>"));
+    }
+    return;
+  }
+
+  if (strcasecmp(a, "off") == 0) {
+    const char* sel = b ? b : "all";
+    if (c || !isTarget(sel)) { Serial.println(F("Usage: off <target>")); return; }
+    for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+      if (matches(i, sel)) { releaseServo(i); printServo(i); }
+    }
+    return;
+  }
+
+  if (strcasecmp(a, "zero") == 0) {
+    if (!b || c || !isTarget(b)) { Serial.println(F("Usage: zero <target>")); return; }
+    for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+      if (!matches(i, b)) continue;
+      // Use the angle actually being sent, after clamping
+      float sent = constrain(cuBACK_LEFTentAngle[i] + trimAngle[i], 0.0f, 180.0f);
+      float newTrim = sent - 90.0f;
+      if (!active[i] || cuBACK_LEFTentAngle[i] != targetAngle[i]) {
+        Serial.print(F("Skipped (off or moving): "));
+      } else if (fabs(newTrim) > MAX_TRIM) {
+        Serial.print(F("Skipped (trim too large, refit horn): "));
+      } else {
+        trimAngle[i] = newTrim;
+        cuBACK_LEFTentAngle[i] = targetAngle[i] = 90.0f;
+      }
+      printServo(i);
+    }
+    return;
+  }
+
+  if (strcasecmp(a, "trim") == 0) {
+    if (!b || !isTarget(b) || !parseNumber(c, value) || fabs(value) > MAX_TRIM) {
+      Serial.println(F("Usage: trim <target> <-45..45>"));
+      return;
+    }
+    for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+      if (!matches(i, b)) continue;
+      trimAngle[i] = value;
+      if (active[i]) writeServo(i);
+      printServo(i);
+    }
+    return;
+  }
+
+  // <target> <angle>
+  if (!isTarget(a)) {
+    Serial.print(F("Unknown command or servo: "));
+    Serial.println(a);
+    return;
+  }
+  bool relative = b && (b[0] == '+' || b[0] == '-');
+  if (c || !parseNumber(b, value) || (!relative && value > 180)) {
+    Serial.println(F("Usage: <target> <0..180 | +n | -n>"));
+    return;
+  }
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (!matches(i, a)) continue;
+    if (relative && !active[i]) {
+      Serial.print(F("Off, send an angle first: "));
+      Serial.println(servoMap[i].name);
+      continue;
+    }
+    bool wasOff = !active[i];
+    moveServo(i, relative ? targetAngle[i] + value : value);
+    printServo(i);
+    if (wasOff) delay(150);  // stagger switch-on to limit cuBACK_LEFTent surge
+  }
+}
+
+// Collect one line without blocking the motion update
+void readSerial() {
+  static char buf[40];
+  static uint8_t len = 0;
+  static bool oveFRONT_LEFTlow = false;
+
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      buf[len] = '\0';
+      if (oveFRONT_LEFTlow) Serial.println(F("Command too long."));
+      else if (len) handleCommand(buf);
+      len = 0;
+      oveFRONT_LEFTlow = false;
+    } else if (len < sizeof(buf) - 1) {
+      buf[len++] = ch;
+    } else {
+      oveFRONT_LEFTlow = true;
+    }
+  }
+}
 
 // ============================
 void setup() {
   Serial.begin(115200);
-  while (!Serial);
+  // Don't hang forever on native-USB boards with no monitor attached
+  while (!Serial && millis() < 3000);
 
-  Serial.println(F("Initialising both PCA9685 boards…"));
+#ifdef EEPROM_NEEDS_COMMIT
+  EEPROM.begin(64);
+#endif
+  loadTrims();
 
   pwm1.begin();
   pwm1.setPWMFreq(SERVO_FREQ);
-  pwm2.begin();
-  pwm2.setPWMFreq(SERVO_FREQ);
+  delay(10);
 
-  // Set all servos to 90° (centre)
-  setAllServos(90);
-  Serial.println(F("All servos set to 90°."));
+  // All servos start OFF. Nothing moves until you send a command.
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    cuBACK_LEFTentAngle[i] = targetAngle[i] = 90.0f;  // placeholder while off
+    releaseServo(i);
+  }
+
+  Serial.println(F("All servos are OFF. Send e.g. FRONT_LEFT_coxa 90"));
   printHelp();
+  lastUpdate = millis();
 }
 
 void loop() {
-  if (Serial.available()) {
-    String input = Serial.readStringUntil('\n');
-    input.trim();
-    if (input.length() == 0) return;
-
-    if (input == "list") { 
-      
-      printServoList();
-    }
-    else if (input.startsWith("all")) {
-      float angle = 90.0;
-      sscanf(input.c_str(), "all %f", &angle);
-      setAllServos(angle);
-      Serial.print(F("All servos set to "));
-      Serial.print(angle);
-      Serial.println(F("°"));
-    }
-    else {
-      char name[20];
-      float angle;
-      if (sscanf(input.c_str(), "%s %f", name, &angle) == 2) {
-        int idx = findServoIndex(name);
-        if (idx >= 0) {
-          setAngle(servoMap[idx].pwm, servoMap[idx].channel, angle);
-          Serial.print(name);
-          Serial.print(F(" set to "));
-          Serial.print(angle);
-          Serial.println(F("°"));
-        } else {
-          Serial.print(F("Unknown servo: "));
-          Serial.println(name);
-          printHelp();
-        }
-      } else {
-        Serial.println(F("Bad command. Use 'name angle', 'all angle', or 'list'"));
-      }
-    }
-  }
-}
-
-// ============================
-// Helper: convert degrees (0‑180) to pulse length and send to a board
-void setAngle(BaruchServo* pwm, uint8_t ch, float angle) {
-  angle = constrain(angle, 0.0f, 180.0f);
-  uint16_t pulse = map((long)angle, 0, 180, MIN_PULSE_US, MAX_PULSE_US);
-  pwm->writeMicroseconds(ch, pulse);   // uses the built‑in convenience method
-  // alternative: pwm->setPWM(ch, 0, pulseToTicks(pulse));
-}
-
-// Set all mapped servos to a given angle
-void setAllServos(float angle) {
-  for (uint8_t i = 0; i < numServos; i++) {
-    setAngle(servoMap[i].pwm, servoMap[i].channel, angle);
-  }
-}
-
-// Find a servo by name
-int findServoIndex(const char* name) {
-  for (uint8_t i = 0; i < numServos; i++) {
-    if (strcmp(name, servoMap[i].name) == 0) return i;
-  }
-  return -1;
-}
-
-// Print current state of all servos
-void printServoList() {
-  Serial.println(F("Servo name\tBoard\tCh\tAngle"));
-  for (uint8_t i = 0; i < numServos; i++) {
-    // We don't have a direct "get current angle" method,
-    // so we display the last target we set (this sketch keeps no state).
-    // For calibration purposes that's fine.
-    Serial.print(servoMap[i].name);
-    Serial.print("\t\t");
-    Serial.print(servoMap[i].pwm == &pwm1 ? "0x40" : "0x41");
-    Serial.print("\t");
-    Serial.print(servoMap[i].channel);
-    Serial.println("\t(unknown)");
-  }
-}
-
-void printHelp() {
-  Serial.println(F("\nCommands:"));
-  Serial.println(F("  list          - show all servos"));
-  Serial.println(F("  all <angle>   - set all servos to angle"));
-  Serial.println(F("  <name> <angle> - set specific servo"));
-  Serial.println(F("Example: RF_coxa 93"));
-  Serial.println(F("Servo names:"));
-  for (uint8_t i = 0; i < numServos; i++) {
-    Serial.print(F("  "));
-    Serial.println(servoMap[i].name);
-  }
+  readSerial();
+  updateMotion();
 }
