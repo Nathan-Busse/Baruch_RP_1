@@ -1,7 +1,13 @@
 /*
  * Baruch Quadruped - Servo Calibration
  * All servos are OFF at power-up and after a reset.
- *   zero <target>      make the cuBACK_LEFTent position read as 90 (stores a trim)
+ *
+ * Seesaw movement: the opposite side always mirrors (Right = 180 - Left).
+ *   FRONT_LEFT_femur 150  -> FRONT_RIGHT_femur goes to 30
+ *   SIDE_LEFT 150         -> SIDE_RIGHT goes to 30
+ *   SIDE_RIGHT 30         -> SIDE_LEFT goes to 150
+ *   all 150 / femur 150   -> Left 150, Right 30
+ *   zero <target>      make the current position read as 90 (stores a trim)
  *   trim <target> -3   set the trim directly
  *   save               write trims to EEPROM
  *   reset              clear trims (then "save" to make it permanent)
@@ -10,6 +16,31 @@
  *   list               show angles and trims
  *   help               show commands
  */
+
+/*
+Note that Left side is adjacent to the right side for example 
+if i were to set all servos to the same acceptable maximum upward angle it would look something like this:
+
+Left side:
+  FRONT_LEFT_coxa 150
+  FRONT_LEFT_femur 150
+  FRONT_LEFT_tibia 150
+
+  BACK_LEFT_coxa 150
+  BACK_LEFT_femur 150
+  BACK_LEFT_tibia 150
+
+
+Right side:
+  FRONT_RIGHT_coxa 30
+  FRONT_RIGHT_femur 30
+  FRONT_RIGHT_tibia 30
+
+  BACK_RIGHT_coxa 30
+  BACK_RIGHT_femur 30
+  BACK_RIGHT_tibia 30
+
+*/
 
 #include <Wire.h>
 #include <EEPROM.h>
@@ -44,7 +75,7 @@ const ServoMapping servoMap[] = {
 const uint8_t NUM_SERVOS = sizeof(servoMap) / sizeof(servoMap[0]);
 
 // ---------- STATE ----------
-float cuBACK_LEFTentAngle[NUM_SERVOS];
+float currentAngle[NUM_SERVOS];
 float targetAngle[NUM_SERVOS];
 float trimAngle[NUM_SERVOS];
 bool  active[NUM_SERVOS];
@@ -54,7 +85,7 @@ unsigned long lastUpdate = 0;
 // ============================
 // Output
 uint16_t pulseFor(uint8_t i) {
-  float a = constrain(cuBACK_LEFTentAngle[i] + trimAngle[i], 0.0f, 180.0f);
+  float a = constrain(currentAngle[i] + trimAngle[i], 0.0f, 180.0f);
   return (uint16_t)(MIN_PULSE_US + a * (MAX_PULSE_US - MIN_PULSE_US) / 180.0f + 0.5f);
 }
 
@@ -65,14 +96,14 @@ void writeServo(uint8_t i) {
 void releaseServo(uint8_t i) {
   servoMap[i].pwm->setPWM(servoMap[i].channel, 0, 4096);  // full off
   active[i] = false;
-  targetAngle[i] = cuBACK_LEFTentAngle[i];
+  targetAngle[i] = currentAngle[i];
 }
 
 void moveServo(uint8_t i, float angle) {
   targetAngle[i] = constrain(angle, 0.0f, 180.0f);
   // A released servo's real position is unknown, so it cannot be ramped
   if (!active[i] || speedDps <= 0) {
-    cuBACK_LEFTentAngle[i] = targetAngle[i];
+    currentAngle[i] = targetAngle[i];
     active[i] = true;
     writeServo(i);
   }
@@ -86,10 +117,10 @@ void updateMotion() {
   lastUpdate = now;
 
   for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-    float diff = targetAngle[i] - cuBACK_LEFTentAngle[i];
+    float diff = targetAngle[i] - currentAngle[i];
     if (!active[i] || diff == 0) continue;
-    if (speedDps <= 0 || fabs(diff) <= step) cuBACK_LEFTentAngle[i] = targetAngle[i];
-    else cuBACK_LEFTentAngle[i] += (diff > 0) ? step : -step;
+    if (speedDps <= 0 || fabs(diff) <= step) currentAngle[i] = targetAngle[i];
+    else currentAngle[i] += (diff > 0) ? step : -step;
     writeServo(i);
   }
 }
@@ -144,10 +175,10 @@ void printList() {
 }
 
 void printHelp() {
-  Serial.println(F("\n<target> = FRONT_LEFT_coxa | FRONT_LEFT | femur | all"));
-  Serial.println(F("  <target> <angle>    move"));
+  Serial.println(F("\n<target> = FRONT_LEFT_coxa | FRONT_LEFT | SIDE_LEFT | femur | all"));
+  Serial.println(F("  <target> <angle>    move (other side mirrors)"));
   Serial.println(F("  <target> +n | -n    nudge"));
-  Serial.println(F("  zero <target>       cuBACK_LEFTent position becomes 90"));
+  Serial.println(F("  zero <target>       current position becomes 90"));
   Serial.println(F("  trim <target> <n>   set trim"));
   Serial.println(F("  off <target>        release"));
   Serial.println(F("  speed <deg/s>       0 = instant"));
@@ -156,11 +187,30 @@ void printHelp() {
 
 // ============================
 // Parsing
+bool isLeft(uint8_t i) {
+  return strstr(servoMap[i].name, "_LEFT_") != NULL;
+}
+
+// The same joint on the opposite side (same FRONT/BACK end)
+uint8_t partnerOf(uint8_t i) {
+  const char* name = servoMap[i].name;
+  for (uint8_t j = 0; j < NUM_SERVOS; j++) {
+    const char* other = servoMap[j].name;
+    if (other[0] == name[0] && isLeft(j) != isLeft(i) &&
+        strcmp(strrchr(other, '_'), strrchr(name, '_')) == 0) return j;
+  }
+  return i;
+}
+
 bool matches(uint8_t i, const char* sel) {
   const char* name = servoMap[i].name;
   if (strcasecmp(sel, "all") == 0 || strcasecmp(sel, name) == 0) return true;
-  if (strlen(sel) == 2 && strncasecmp(sel, name, 2) == 0) return true;  // leg
-  return strcasecmp(sel, name + 3) == 0;                               // joint
+  if (strcasecmp(sel, "SIDE_LEFT") == 0 || strcasecmp(sel, "LEFT") == 0) return isLeft(i);
+  if (strcasecmp(sel, "SIDE_RIGHT") == 0 || strcasecmp(sel, "RIGHT") == 0) return !isLeft(i);
+  const char* underscore = strrchr(name, '_');   // splits leg and joint
+  size_t legLen = underscore - name;
+  if (strlen(sel) == legLen && strncasecmp(sel, name, legLen) == 0) return true;  // leg
+  return strcasecmp(sel, underscore + 1) == 0;                                    // joint
 }
 
 bool isTarget(const char* sel) {
@@ -229,15 +279,15 @@ void handleCommand(char* line) {
     for (uint8_t i = 0; i < NUM_SERVOS; i++) {
       if (!matches(i, b)) continue;
       // Use the angle actually being sent, after clamping
-      float sent = constrain(cuBACK_LEFTentAngle[i] + trimAngle[i], 0.0f, 180.0f);
+      float sent = constrain(currentAngle[i] + trimAngle[i], 0.0f, 180.0f);
       float newTrim = sent - 90.0f;
-      if (!active[i] || cuBACK_LEFTentAngle[i] != targetAngle[i]) {
+      if (!active[i] || currentAngle[i] != targetAngle[i]) {
         Serial.print(F("Skipped (off or moving): "));
       } else if (fabs(newTrim) > MAX_TRIM) {
         Serial.print(F("Skipped (trim too large, refit horn): "));
       } else {
         trimAngle[i] = newTrim;
-        cuBACK_LEFTentAngle[i] = targetAngle[i] = 90.0f;
+        currentAngle[i] = targetAngle[i] = 90.0f;
       }
       printServo(i);
     }
@@ -269,17 +319,29 @@ void handleCommand(char* line) {
     Serial.println(F("Usage: <target> <0..180 | +n | -n>"));
     return;
   }
-  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-    if (!matches(i, a)) continue;
-    if (relative && !active[i]) {
+  // Seesaw: every move drives both sides. Right = 180 - Left.
+  // If a command covers both sides (all, femur), the angle is the LEFT angle.
+  for (uint8_t left = 0; left < NUM_SERVOS; left++) {
+    if (!isLeft(left)) continue;
+    uint8_t right = partnerOf(left);
+    bool leftNamed = matches(left, a);
+    if (!leftNamed && !matches(right, a)) continue;
+
+    uint8_t named = leftNamed ? left : right;
+    if (relative && !active[named]) {
       Serial.print(F("Off, send an angle first: "));
-      Serial.println(servoMap[i].name);
+      Serial.println(servoMap[named].name);
       continue;
     }
-    bool wasOff = !active[i];
-    moveServo(i, relative ? targetAngle[i] + value : value);
-    printServo(i);
-    if (wasOff) delay(150);  // stagger switch-on to limit cuBACK_LEFTent surge
+    float angle = relative ? targetAngle[named] + value : value;
+    float leftAngle = constrain(leftNamed ? angle : 180.0f - angle, 0.0f, 180.0f);
+
+    bool wasOff = !active[left] || !active[right];
+    moveServo(left, leftAngle);
+    moveServo(right, 180.0f - leftAngle);
+    printServo(left);
+    printServo(right);
+    if (wasOff) delay(150);  // stagger switch-on to limit current surge
   }
 }
 
@@ -287,20 +349,20 @@ void handleCommand(char* line) {
 void readSerial() {
   static char buf[40];
   static uint8_t len = 0;
-  static bool oveFRONT_LEFTlow = false;
+  static bool overflow = false;
 
   while (Serial.available()) {
     char ch = Serial.read();
     if (ch == '\n' || ch == '\r') {
       buf[len] = '\0';
-      if (oveFRONT_LEFTlow) Serial.println(F("Command too long."));
+      if (overflow) Serial.println(F("Command too long."));
       else if (len) handleCommand(buf);
       len = 0;
-      oveFRONT_LEFTlow = false;
+      overflow = false;
     } else if (len < sizeof(buf) - 1) {
       buf[len++] = ch;
     } else {
-      oveFRONT_LEFTlow = true;
+      overflow = true;
     }
   }
 }
@@ -322,7 +384,7 @@ void setup() {
 
   // All servos start OFF. Nothing moves until you send a command.
   for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-    cuBACK_LEFTentAngle[i] = targetAngle[i] = 90.0f;  // placeholder while off
+    currentAngle[i] = targetAngle[i] = 90.0f;  // placeholder while off
     releaseServo(i);
   }
 
