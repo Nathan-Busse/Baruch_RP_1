@@ -1,16 +1,22 @@
 /*
  * Baruch Quadruped - Deployment 1 Stow Legs
- * All servos are OFF at power-up. With no serial monitor, the legs move to
- * the stowed pose at speed 40 after 7 seconds. With a serial monitor
- * connected, servos stay OFF until you send a command (stow, stow <target>).
+ * All servos are OFF at power-up. With no serial monitor, the legs stow
+ * after 7 seconds. With a serial monitor connected, servos stay OFF until
+ * you send a command (stow, stow <target>).
  *
  * Seesaw movement: the opposite side always mirrors (Right = 180 - Left).
  *
  * Stowed pose (maximum upward angles):
  *   Set per leg and joint in the *_STOW_ANGLE defines below.
+ * Standing pose the robot starts from:
+ *   Set per leg and joint in the *_UNSTOW_ANGLE defines (same as the Unstow sketch).
  *
- * Stow sequence: servos are released (off), centred at 90, then stowed
- * tibia first, femur second, coxa last, at STOW_SPEED.
+ * Stow sequence (the robot jacks itself down from the UNSTOWed pose):
+ *   1) servos are switched on at the UNSTOW angles, coxa at 90
+ *   2) femur + tibia of every leg are driven from ONE shared timer, so all
+ *      those motors start, move and stop together (eased in and out) while
+ *      the coxas stay locked at 90
+ *   3) coxa moves to its stow angle (all coxas together)
  */
 
 #include <Wire.h>
@@ -22,11 +28,15 @@
 #define MIN_PULSE_US   500     // pulse width for   0 deg
 #define MAX_PULSE_US   2500    // pulse width for 180 deg
 #define MAX_TRIM       45.0f   // largest allowed trim, degrees
-#define DEFAULT_SPEED  60.0f   // deg/s
+#define DEFAULT_SPEED  60.0f   // deg/s (manual moves)
 #define EEPROM_MAGIC   0xBA51  // marks valid saved trims
 
 #define SERVO_OFF_TIMER 7000   // all servos stay off after power-up for 7 seconds and when serial monitor is not being used.
-#define STOW_SPEED      40.0f  // deg/s used while stowing
+#define STOW_SPEED      20.0f  // average deg/s of the longest femur/tibia travel while jacking down
+#define COXA_STOW_SPEED 30.0f  // deg/s for the final coxa move
+#define COXA_HOLD_ANGLE 90.0f  // coxa stays here while the body jacks down
+#define RELEASE_AFTER_STOW 0   // 1 = release servos once stowed, 0 = keep holding
+
 // Stow angles per leg and joint (not mirrored). Define each one here.
 
 // Front left:
@@ -48,6 +58,27 @@
 #define BACK_LEFT_COXA_STOW_ANGLE   30.0f
 #define BACK_LEFT_FEMUR_STOW_ANGLE  150.0f
 #define BACK_LEFT_TIBIA_STOW_ANGLE  150.0f
+
+// UNSTOW angles: the standing pose the robot is in when stow starts.
+// Front left:
+#define FRONT_LEFT_COXA_UNSTOW_ANGLE   90.0f
+#define FRONT_LEFT_FEMUR_UNSTOW_ANGLE  70.0f
+#define FRONT_LEFT_TIBIA_UNSTOW_ANGLE  70.0f
+
+// Front right:
+#define FRONT_RIGHT_COXA_UNSTOW_ANGLE  90.0f
+#define FRONT_RIGHT_FEMUR_UNSTOW_ANGLE 110.0f
+#define FRONT_RIGHT_TIBIA_UNSTOW_ANGLE 110.0f
+
+// Back right:
+#define BACK_RIGHT_COXA_UNSTOW_ANGLE   90.0f
+#define BACK_RIGHT_FEMUR_UNSTOW_ANGLE  110.0f
+#define BACK_RIGHT_TIBIA_UNSTOW_ANGLE  110.0f
+
+// Back left:
+#define BACK_LEFT_COXA_UNSTOW_ANGLE    90.0f
+#define BACK_LEFT_FEMUR_UNSTOW_ANGLE   70.0f
+#define BACK_LEFT_TIBIA_UNSTOW_ANGLE   70.0f
 
 // Compile-time check: every servo needs a stow angle before this builds
 #ifndef FRONT_LEFT_COXA_STOW_ANGLE
@@ -206,8 +237,9 @@ void printHelp() {
   Serial.println(F("  trim <target> <n>   set trim"));
   Serial.println(F("  off <target>        release"));
   Serial.println(F("  speed <deg/s>       0 = instant"));
-  Serial.println(F("  stow                release, centre 90, then tibia > femur > coxa"));
+  Serial.println(F("  stow                from UNSTOW pose: jack femur+tibia down in sync (coxa 90), then coxa"));
   Serial.println(F("  stow <target>       same sequence for one servo, leg, joint or side"));
+  Serial.println(F("  stop                freeze a running stow, servos keep holding"));
   Serial.println(F("  save | reset | list | help"));
 }
 
@@ -256,7 +288,7 @@ bool parseNumber(const char* s, float &out) {
   return true;
 }
 
-// Stow angles, in the same order as servoMap
+// Stow and unstow angles, in the same order as servoMap
 const float stowAngles[NUM_SERVOS] = {
   FRONT_LEFT_COXA_STOW_ANGLE,  FRONT_LEFT_FEMUR_STOW_ANGLE,  FRONT_LEFT_TIBIA_STOW_ANGLE,
   FRONT_RIGHT_COXA_STOW_ANGLE, FRONT_RIGHT_FEMUR_STOW_ANGLE, FRONT_RIGHT_TIBIA_STOW_ANGLE,
@@ -264,38 +296,85 @@ const float stowAngles[NUM_SERVOS] = {
   BACK_LEFT_COXA_STOW_ANGLE,   BACK_LEFT_FEMUR_STOW_ANGLE,   BACK_LEFT_TIBIA_STOW_ANGLE
 };
 
+const float unstowAngles[NUM_SERVOS] = {
+  FRONT_LEFT_COXA_UNSTOW_ANGLE,  FRONT_LEFT_FEMUR_UNSTOW_ANGLE,  FRONT_LEFT_TIBIA_UNSTOW_ANGLE,
+  FRONT_RIGHT_COXA_UNSTOW_ANGLE, FRONT_RIGHT_FEMUR_UNSTOW_ANGLE, FRONT_RIGHT_TIBIA_UNSTOW_ANGLE,
+  BACK_RIGHT_COXA_UNSTOW_ANGLE,  BACK_RIGHT_FEMUR_UNSTOW_ANGLE,  BACK_RIGHT_TIBIA_UNSTOW_ANGLE,
+  BACK_LEFT_COXA_UNSTOW_ANGLE,   BACK_LEFT_FEMUR_UNSTOW_ANGLE,   BACK_LEFT_TIBIA_UNSTOW_ANGLE
+};
+
 float stowAngleFor(uint8_t i) {
   return stowAngles[i];
 }
 
 // ---------- Sequenced stow ----------
-// 1) release (disable) servos  2) centre at 90  3) tibia  4) femur  5) coxa
-// Each servo goes to its own stow angle (not mirrored). Non-blocking: runs
-// from loop() through updateStow(), so serial commands stay responsive.
-enum StowPhase : uint8_t { STOW_IDLE, STOW_RELEASE, STOW_SETTLE, STOW_TIBIA, STOW_FEMUR, STOW_COXA };
-const unsigned long STOW_RELEASE_MS = 300;   // servos stay off this long first
-const unsigned long STOW_SETTLE_MS  = 1000;  // time to reach 90 before stowing
+// 1) switch on at the UNSTOW pose (coxa 90)  2) settle
+// 3) jack down: femur + tibia of every selected servo share ONE timer, coxa stays 90
+// 4) coxa to its stow angle (all coxas together)
+// Non-blocking: runs from loop() through updateStow(), so serial commands stay
+// responsive (only stop / off / list / help are accepted while it runs).
+enum StowPhase : uint8_t { STOW_IDLE, STOW_SETTLE, STOW_JACK, STOW_COXA };
+const uint8_t COXA_BIT  = 1;
+const uint8_t FEMUR_BIT = 2;
+const uint8_t TIBIA_BIT = 4;
+const unsigned long STOW_SETTLE_MS = 1000;  // time to settle at the UNSTOW pose before jacking down
 uint8_t stowPhase = STOW_IDLE;
 bool stowSel[NUM_SERVOS];
 unsigned long stowPhaseStart = 0;
+
+// State of the move in progress
+bool  moving[NUM_SERVOS];
+float moveFrom[NUM_SERVOS];
+float moveTo[NUM_SERVOS];
+float moveDurationMs = 0;
+unsigned long moveStart = 0;
 
 bool isJoint(uint8_t i, const char* joint) {
   return strcasecmp(strrchr(servoMap[i].name, '_') + 1, joint) == 0;
 }
 
-// Send the selected servos of one joint to their stow angles
-void beginJoint(const char* joint) {
-  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-    if (stowSel[i] && isJoint(i, joint)) moveServo(i, stowAngleFor(i));
-  }
+uint8_t jointBit(uint8_t i) {
+  if (isJoint(i, "coxa")) return COXA_BIT;
+  if (isJoint(i, "femur")) return FEMUR_BIT;
+  return TIBIA_BIT;
 }
 
-// True when every selected servo of the joint has arrived (or is off)
-bool jointDone(const char* joint) {
+// Start moving the selected servos of the chosen joints (bit mask) to their stow
+// angles. They all share one timer, so they arrive at the same moment even if
+// their travel differs; the longest travel sets the duration.
+void beginMove(uint8_t jointMask, float speed) {
+  float maxDiff = 0;
   for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-    if (stowSel[i] && isJoint(i, joint) && active[i] && currentAngle[i] != targetAngle[i]) return false;
+    moving[i] = stowSel[i] && (jointBit(i) & jointMask);
+    if (!moving[i]) continue;
+    moveFrom[i] = currentAngle[i];
+    moveTo[i] = constrain(stowAngleFor(i), 0.0f, 180.0f);
+    float d = fabs(moveTo[i] - moveFrom[i]);
+    if (d > maxDiff) maxDiff = d;
   }
-  return true;
+  moveDurationMs = maxDiff / speed * 1000.0f;
+  moveStart = millis();
+}
+
+// Advance the move at the servo frame rate (20 ms), writing all motors in one
+// pass with the same eased progress. Returns true once it has finished.
+bool stepMove() {
+  static unsigned long lastStep = 0;
+  unsigned long now = millis();
+  if (now - lastStep < 20) return false;
+  lastStep = now;
+
+  float t = (moveDurationMs > 0) ? (now - moveStart) / moveDurationMs : 1.0f;
+  if (t > 1.0f) t = 1.0f;
+  float s = t * t * (3.0f - 2.0f * t);   // ease in / ease out, same for every motor
+
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (!moving[i]) continue;
+    currentAngle[i] = moveFrom[i] + (moveTo[i] - moveFrom[i]) * s;
+    targetAngle[i] = currentAngle[i];   // keeps updateMotion() out of the way
+    writeServo(i);
+  }
+  return t >= 1.0f;
 }
 
 // sel is any <target> (servo, leg, joint, side, all)
@@ -304,14 +383,18 @@ void startStow(const char* sel) {
     Serial.println(F("Stow already running."));
     return;
   }
-  speedDps = STOW_SPEED;
+  Serial.println(F("Stow: switching on at UNSTOW pose (robot must be standing)."));
   for (uint8_t i = 0; i < NUM_SERVOS; i++) {
     stowSel[i] = matches(i, sel);
-    if (stowSel[i]) releaseServo(i);
+    if (!stowSel[i]) continue;
+    float a = isJoint(i, "coxa") ? COXA_HOLD_ANGLE : unstowAngles[i];
+    currentAngle[i] = targetAngle[i] = a;
+    active[i] = true;
+    writeServo(i);
+    delay(150);  // stagger switch-on to limit current surge
   }
-  stowPhase = STOW_RELEASE;
+  stowPhase = STOW_SETTLE;
   stowPhaseStart = millis();
-  Serial.println(F("Stow: servos released."));
 }
 
 void stowLegs() {
@@ -323,43 +406,29 @@ void updateStow() {
   unsigned long now = millis();
 
   switch (stowPhase) {
-    case STOW_RELEASE:
-      if (now - stowPhaseStart < STOW_RELEASE_MS) return;
-      for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-        if (!stowSel[i]) continue;
-        moveServo(i, 90.0f);
-        delay(150);  // stagger switch-on to limit current surge
-      }
-      Serial.println(F("Stow: centred at 90."));
-      stowPhase = STOW_SETTLE;
-      stowPhaseStart = millis();
-      break;
-
     case STOW_SETTLE:
       if (now - stowPhaseStart < STOW_SETTLE_MS) return;
-      Serial.println(F("Stow: tibia."));
-      beginJoint("tibia");
-      stowPhase = STOW_TIBIA;
+      Serial.println(F("Stow: jacking down, femur + tibia in sync, coxa at 90."));
+      beginMove(FEMUR_BIT | TIBIA_BIT, STOW_SPEED);
+      stowPhase = STOW_JACK;
       break;
 
-    case STOW_TIBIA:
-      if (!jointDone("tibia")) return;
-      Serial.println(F("Stow: femur."));
-      beginJoint("femur");
-      stowPhase = STOW_FEMUR;
-      break;
-
-    case STOW_FEMUR:
-      if (!jointDone("femur")) return;
+    case STOW_JACK:
+      if (!stepMove()) return;
       Serial.println(F("Stow: coxa."));
-      beginJoint("coxa");
+      beginMove(COXA_BIT, COXA_STOW_SPEED);
       stowPhase = STOW_COXA;
       break;
 
     case STOW_COXA:
-      if (!jointDone("coxa")) return;
+      if (!stepMove()) return;
       stowPhase = STOW_IDLE;
+#if RELEASE_AFTER_STOW
+      for (uint8_t i = 0; i < NUM_SERVOS; i++) if (stowSel[i]) releaseServo(i);
+      Serial.println(F("Stow complete. Servos released."));
+#else
       Serial.println(F("Stow complete."));
+#endif
       for (uint8_t i = 0; i < NUM_SERVOS; i++) if (stowSel[i]) printServo(i);
       break;
   }
@@ -376,9 +445,24 @@ void handleCommand(char* line) {
   }
   float value;
 
+  // While stow runs, only stop, off, list and help are accepted
+  bool busy = (stowPhase != STOW_IDLE);
+  if (busy && strcasecmp(a, "stop") != 0 && strcasecmp(a, "off") != 0 &&
+      strcasecmp(a, "list") != 0 && strcasecmp(a, "help") != 0) {
+    Serial.println(F("Stow running. Send stop to freeze or off to release."));
+    return;
+  }
+
   if (!b && strcasecmp(a, "list") == 0) { printList(); return; }
   if (!b && strcasecmp(a, "help") == 0) { printHelp(); return; }
   if (!b && strcasecmp(a, "save") == 0) { saveTrims(); return; }
+
+  if (!b && strcasecmp(a, "stop") == 0) {
+    stowPhase = STOW_IDLE;
+    Serial.println(F("Stop: frozen, servos still holding. Send off to release."));
+    return;
+  }
+
   if (strcasecmp(a, "stow") == 0) {
     if (c) { Serial.println(F("Usage: stow [target]")); return; }
     if (!b) { stowLegs(); return; }                       // stow = everything
@@ -409,6 +493,11 @@ void handleCommand(char* line) {
 
   if (strcasecmp(a, "off") == 0) {
     const char* sel = b ? b : "all";
+    if (busy) {                      // abort: release everything
+      sel = "all";
+      stowPhase = STOW_IDLE;
+      Serial.println(F("Stow aborted."));
+    }
     if (c || !isTarget(sel)) { Serial.println(F("Usage: off <target>")); return; }
     for (uint8_t i = 0; i < NUM_SERVOS; i++) {
       if (matches(i, sel)) { releaseServo(i); printServo(i); }
@@ -523,6 +612,7 @@ void setup() {
 
   pwm1.begin();
   pwm1.setPWMFreq(SERVO_FREQ);
+  Wire.setClock(400000);   // faster I2C so all motors update well inside one 20 ms frame
   delay(10);
 
   // All servos start OFF for SERVO_OFF_TIMER ms after boot
