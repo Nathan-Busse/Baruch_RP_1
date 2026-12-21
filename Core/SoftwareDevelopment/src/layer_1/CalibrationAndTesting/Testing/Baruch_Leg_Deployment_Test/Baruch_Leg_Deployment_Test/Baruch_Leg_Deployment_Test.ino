@@ -154,38 +154,46 @@
 #ifndef FRONT_LEFT_COXA_STOW_ANGLE
   #error "Define FRONT_LEFT_COXA_STOW_ANGLE"
 #endif
-#ifndef FRONT_LEFT_FEMUR_STOW_ANGLE
-  #error "Define FRONT_LEFT_FEMUR_STOW_ANGLE"
-#endif
 #ifndef FRONT_LEFT_TIBIA_STOW_ANGLE
   #error "Define FRONT_LEFT_TIBIA_STOW_ANGLE"
 #endif
+#ifndef FRONT_LEFT_FEMUR_STOW_ANGLE
+  #error "Define FRONT_LEFT_FEMUR_STOW_ANGLE"
+#endif
+
+
 #ifndef FRONT_RIGHT_COXA_STOW_ANGLE
   #error "Define FRONT_RIGHT_COXA_STOW_ANGLE"
-#endif
-#ifndef FRONT_RIGHT_FEMUR_STOW_ANGLE
-  #error "Define FRONT_RIGHT_FEMUR_STOW_ANGLE"
 #endif
 #ifndef FRONT_RIGHT_TIBIA_STOW_ANGLE
   #error "Define FRONT_RIGHT_TIBIA_STOW_ANGLE"
 #endif
+#ifndef FRONT_RIGHT_FEMUR_STOW_ANGLE
+  #error "Define FRONT_RIGHT_FEMUR_STOW_ANGLE"
+#endif
+
+
 #ifndef BACK_RIGHT_COXA_STOW_ANGLE
   #error "Define BACK_RIGHT_COXA_STOW_ANGLE"
-#endif
-#ifndef BACK_RIGHT_FEMUR_STOW_ANGLE
-  #error "Define BACK_RIGHT_FEMUR_STOW_ANGLE"
 #endif
 #ifndef BACK_RIGHT_TIBIA_STOW_ANGLE
   #error "Define BACK_RIGHT_TIBIA_STOW_ANGLE"
 #endif
+#ifndef BACK_RIGHT_FEMUR_STOW_ANGLE
+  #error "Define BACK_RIGHT_FEMUR_STOW_ANGLE"
+#endif
+
+
+
+
 #ifndef BACK_LEFT_COXA_STOW_ANGLE
   #error "Define BACK_LEFT_COXA_STOW_ANGLE"
 #endif
-#ifndef BACK_LEFT_FEMUR_STOW_ANGLE
-  #error "Define BACK_LEFT_FEMUR_STOW_ANGLE"
-#endif
 #ifndef BACK_LEFT_TIBIA_STOW_ANGLE
   #error "Define BACK_LEFT_TIBIA_STOW_ANGLE"
+#endif
+#ifndef BACK_LEFT_FEMUR_STOW_ANGLE
+  #error "Define BACK_LEFT_FEMUR_STOW_ANGLE"
 #endif
 
 #if defined(ESP32) || defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)

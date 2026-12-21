@@ -47,30 +47,27 @@ Right side:
 #include <BaruchServo.h>
 
 // ---------- USER CONFIGURATION ----------
-#define SERVO_FREQ     50      // Hz
-#define MIN_PULSE_US   500     // pulse width for   0 deg
-#define MAX_PULSE_US   2500    // pulse width for 180 deg
-#define MAX_TRIM       45.0f   // largest allowed trim, degrees
-#define DEFAULT_SPEED  60.0f   // deg/s
-#define EEPROM_MAGIC   0xBA51  // marks valid saved trims
+#define SERVO_FREQ 50        // Hz
+#define MIN_PULSE_US 500     // pulse width for   0 deg
+#define MAX_PULSE_US 2500    // pulse width for 180 deg
+#define MAX_TRIM 45.0f       // largest allowed trim, degrees
+#define DEFAULT_SPEED 60.0f  // deg/s
+#define EEPROM_MAGIC 0xBA51  // marks valid saved trims
 
 #if defined(ESP32) || defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
-  #define EEPROM_NEEDS_COMMIT
+#define EEPROM_NEEDS_COMMIT
 #endif
 BaruchServo pwm1 = BaruchServo(0x40);
 
 // ---------- SERVO TABLE ----------
 struct ServoMapping {
-  const char* name;      // format: LEG_joint
+  const char* name;  // format: LEG_joint
   BaruchServo* pwm;
   uint8_t channel;
 };
 
 const ServoMapping servoMap[] = {
-  {"FRONT_LEFT_coxa", &pwm1, 0},  {"FRONT_LEFT_femur", &pwm1, 1},  {"FRONT_LEFT_tibia", &pwm1, 2},
-  {"FRONT_RIGHT_coxa", &pwm1, 4},  {"FRONT_RIGHT_femur", &pwm1, 5},  {"FRONT_RIGHT_tibia", &pwm1, 6},
-  {"BACK_RIGHT_coxa", &pwm1, 8},  {"BACK_RIGHT_femur", &pwm1, 9},  {"BACK_RIGHT_tibia", &pwm1, 10},
-  {"BACK_LEFT_coxa", &pwm1, 12}, {"BACK_LEFT_femur", &pwm1, 13}, {"BACK_LEFT_tibia", &pwm1, 14}
+  { "FRONT_LEFT_coxa", &pwm1, 0 }, { "FRONT_LEFT_femur", &pwm1, 1 }, { "FRONT_LEFT_tibia", &pwm1, 2 }, { "FRONT_RIGHT_coxa", &pwm1, 4 }, { "FRONT_RIGHT_femur", &pwm1, 5 }, { "FRONT_RIGHT_tibia", &pwm1, 6 }, { "BACK_RIGHT_coxa", &pwm1, 8 }, { "BACK_RIGHT_femur", &pwm1, 9 }, { "BACK_RIGHT_tibia", &pwm1, 10 }, { "BACK_LEFT_coxa", &pwm1, 12 }, { "BACK_LEFT_femur", &pwm1, 13 }, { "BACK_LEFT_tibia", &pwm1, 14 }
 };
 const uint8_t NUM_SERVOS = sizeof(servoMap) / sizeof(servoMap[0]);
 
@@ -78,7 +75,7 @@ const uint8_t NUM_SERVOS = sizeof(servoMap) / sizeof(servoMap[0]);
 float currentAngle[NUM_SERVOS];
 float targetAngle[NUM_SERVOS];
 float trimAngle[NUM_SERVOS];
-bool  active[NUM_SERVOS];
+bool active[NUM_SERVOS];
 float speedDps = DEFAULT_SPEED;
 unsigned long lastUpdate = 0;
 
@@ -196,8 +193,7 @@ uint8_t partnerOf(uint8_t i) {
   const char* name = servoMap[i].name;
   for (uint8_t j = 0; j < NUM_SERVOS; j++) {
     const char* other = servoMap[j].name;
-    if (other[0] == name[0] && isLeft(j) != isLeft(i) &&
-        strcmp(strrchr(other, '_'), strrchr(name, '_')) == 0) return j;
+    if (other[0] == name[0] && isLeft(j) != isLeft(i) && strcmp(strrchr(other, '_'), strrchr(name, '_')) == 0) return j;
   }
   return i;
 }
@@ -207,7 +203,7 @@ bool matches(uint8_t i, const char* sel) {
   if (strcasecmp(sel, "all") == 0 || strcasecmp(sel, name) == 0) return true;
   if (strcasecmp(sel, "SIDE_LEFT") == 0 || strcasecmp(sel, "LEFT") == 0) return isLeft(i);
   if (strcasecmp(sel, "SIDE_RIGHT") == 0 || strcasecmp(sel, "RIGHT") == 0) return !isLeft(i);
-  const char* underscore = strrchr(name, '_');   // splits leg and joint
+  const char* underscore = strrchr(name, '_');  // splits leg and joint
   size_t legLen = underscore - name;
   if (strlen(sel) == legLen && strncasecmp(sel, name, legLen) == 0) return true;  // leg
   return strcasecmp(sel, underscore + 1) == 0;                                    // joint
@@ -221,7 +217,7 @@ bool isTarget(const char* sel) {
 }
 
 // Strict number parsing: rejects "9o", "abc", "nan", etc.
-bool parseNumber(const char* s, float &out) {
+bool parseNumber(const char* s, float& out) {
   if (s == NULL) return false;
   char* end;
   float v = strtod(s, &end);
@@ -241,9 +237,18 @@ void handleCommand(char* line) {
   }
   float value;
 
-  if (!b && strcasecmp(a, "list") == 0) { printList(); return; }
-  if (!b && strcasecmp(a, "help") == 0) { printHelp(); return; }
-  if (!b && strcasecmp(a, "save") == 0) { saveTrims(); return; }
+  if (!b && strcasecmp(a, "list") == 0) {
+    printList();
+    return;
+  }
+  if (!b && strcasecmp(a, "help") == 0) {
+    printHelp();
+    return;
+  }
+  if (!b && strcasecmp(a, "save") == 0) {
+    saveTrims();
+    return;
+  }
 
   if (!b && strcasecmp(a, "reset") == 0) {
     for (uint8_t i = 0; i < NUM_SERVOS; i++) {
@@ -267,15 +272,24 @@ void handleCommand(char* line) {
 
   if (strcasecmp(a, "off") == 0) {
     const char* sel = b ? b : "all";
-    if (c || !isTarget(sel)) { Serial.println(F("Usage: off <target>")); return; }
+    if (c || !isTarget(sel)) {
+      Serial.println(F("Usage: off <target>"));
+      return;
+    }
     for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-      if (matches(i, sel)) { releaseServo(i); printServo(i); }
+      if (matches(i, sel)) {
+        releaseServo(i);
+        printServo(i);
+      }
     }
     return;
   }
 
   if (strcasecmp(a, "zero") == 0) {
-    if (!b || c || !isTarget(b)) { Serial.println(F("Usage: zero <target>")); return; }
+    if (!b || c || !isTarget(b)) {
+      Serial.println(F("Usage: zero <target>"));
+      return;
+    }
     for (uint8_t i = 0; i < NUM_SERVOS; i++) {
       if (!matches(i, b)) continue;
       // Use the angle actually being sent, after clamping
@@ -371,7 +385,8 @@ void readSerial() {
 void setup() {
   Serial.begin(115200);
   // Don't hang forever on native-USB boards with no monitor attached
-  while (!Serial && millis() < 3000);
+  while (!Serial && millis() < 3000)
+    ;
 
 #ifdef EEPROM_NEEDS_COMMIT
   EEPROM.begin(64);
