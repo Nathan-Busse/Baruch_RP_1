@@ -1,11 +1,11 @@
 /*
  * Baruch Quadruped - Deployment Test
- * Deployment 1 UNSTOW Legs and Deployment 1 Stow Legs combined in one sketch.
  *
+ * Deployment 1 UNSTOW Legs and Deployment 1 Stow Legs combined in one sketch.00.......
  * All servos are OFF at power-up. With no serial monitor, the sketch runs the
  * AUTO_RUN action after 7 seconds (default: UNSTOW, hold, then STOW). With a
  * serial monitor connected, servos stay OFF until you send a command:
- *   UNSTOW [target], STOW [target], TEST
+ *   UNSTOW [target], LOWER <degrees>, STOW [target], TEST
  *
  * Seesaw movement: the opposite side always mirrors (Right = 180 - Left).
  *
@@ -16,18 +16,23 @@
  *
  * UNSTOW sequence:
  *   1) servos that are off are switched on at the STOW angles, where the legs
- *      physically are (no snap to 90 first); servos already on start from where they are
+ *      physically are(no snap to 90 first); servos already on start from where they are
  *   2) ALL joints (coxa, femur and tibia of every selected leg) move together
  *      to the UNSTOW angles at a safe speed (UNSTOW_SPEED)
  *
- * Stow sequence (the robot jacks itself down from the UNSTOWed pose):
- *   1) servos that are off are switched on at the UNSTOW angles, coxa at 90
- *   2) any coxa not yet at 90 is eased there
- *   3) femur + tibia of every leg move together while the coxas stay locked at 90
- *   4) coxa moves to its stow angle (all coxas together)
+ * LOWER command (manual ground-clearance check, before STOW):
+ *   LOWER <degrees> moves every femur and tibia by that many degrees toward
+ *   its own configured STOW angle. Coxas are not moved and must already be
+ *   active and at COXA_HOLD_ANGLE. Repeat small steps while checking clearance.
  *
- * TEST sequence: UNSTOW, hold for TEST_HOLD_MS with the servos still holding,
- * then the Stow sequence, all legs.
+ * Stow sequence (only permitted after a LOWER command):
+ *   1) any coxa not yet at 90 is eased there
+ *   2) femur + tibia move to their configured stow angles while coxas stay at 90
+ *   3) coxa moves to its stow angle (all selected coxas together)
+ *
+ * TEST sequence: UNSTOW, then hold for TEST_HOLD_MS. It deliberately does not
+ * STOW automatically: the operator must inspect ground clearance, issue one or
+ * more LOWER commands, and then issue STOW.
  *
  * SMOOTH MOTION: every move of every servo, manual or sequenced, follows a
  * minimum-jerk (quintic) curve: it starts and stops with zero speed and zero
@@ -54,12 +59,12 @@
 
 // What runs by itself after SERVO_OFF_TIMER when no serial monitor is attached:
 //   0 = nothing   1 = UNSTOW (robot must start folded)   2 = STOW (robot must start standing)
-//   3 = TEST: UNSTOW, hold, then STOW (robot must start folded)
+//   3 = TEST: UNSTOW and hold for inspection (robot must start folded)
 #define AUTO_RUN          3
 
-#define UNSTOW_SPEED      30.0f  // average deg/s of the longest travel while UNSTOWing (slow = safe, lifting the robot is a heavy load)
-#define STOW_SPEED        30.0f  // average deg/s of the longest femur/tibia travel while jacking down
-#define COXA_STOW_SPEED   30.0f  // average deg/s for coxa moves of STOW
+#define UNSTOW_SPEED      35.0f  // average deg/s of the longest travel while UNSTOWing (slow = safe, lifting the robot is a heavy load)
+#define STOW_SPEED        35.0f  // average deg/s of the longest femur/tibia travel while jacking down
+#define COXA_STOW_SPEED   35.0f  // average deg/s for coxa moves of STOW
 #define COXA_HOLD_ANGLE   90.0f  // coxa stays here while the body jacks down
 #define TEST_HOLD_MS      4000   // standing pause between UNSTOW and STOW in TEST
 #define RELEASE_AFTER_STOW 0     // 1 = release servos once stowed, 0 = keep holding
@@ -89,6 +94,12 @@
 #define BACK_LEFT_COXA_UNSTOW_ANGLE   90.0f
 #define BACK_LEFT_FEMUR_UNSTOW_ANGLE  70.0f
 #define BACK_LEFT_TIBIA_UNSTOW_ANGLE  90.0f
+
+// Manual pre-stow lowering configuration.
+#define LOWER_SPEED       10.0f  // slow average deg/s for each LOWER increment
+#define LOWER_MAX_STEP    20.0f  // maximum degrees accepted in one LOWER command
+#define COXA_TOLERANCE     3.0f  // allowed deviation from COXA_HOLD_ANGLE
+
 
 // Stow angles per leg and joint (not mirrored). Define each one here.
 
@@ -445,8 +456,10 @@ void printHelp() {
   Serial.println(F("  <target> +n | -n    nudge"));
   Serial.println(F("  UNSTOW              from STOW pose: all joints move together, eased, slow"));
   Serial.println(F("  UNSTOW <target>     same for one servo, leg, joint or side"));
-  Serial.println(F("  STOW                from UNSTOW pose: jack femur+tibia down in sync (coxa 90), then coxa"));
-  Serial.println(F("  STOW <target>       same sequence for one servo, leg, joint or side"));
+  Serial.println(F("  LOWER <degrees>     move all femur+tibia joints toward stow by a small step; coxas stay at 90"));
+  Serial.println(F("  Repeat LOWER steps while checking clearance; wait for each move to finish"));
+  Serial.println(F("  STOW                requires at least one completed LOWER command; then stows all legs"));
+  Serial.println(F("  STOW <target>       same guarded sequence for one servo, leg, joint or side"));
   Serial.println(F("  TEST                UNSTOW, hold, then STOW (all legs)"));
   Serial.println(F("  stop                brake smoothly, servos keep holding"));
   Serial.println(F("  off <target>        release (the legs go limp)"));
@@ -548,6 +561,7 @@ const unsigned long STOW_SETTLE_MS   = 1000;  // time to settle at the UNSTOW po
 uint8_t seqPhase = SEQ_IDLE;
 uint8_t seqOp = OP_UNSTOW;
 bool testMode = false;
+bool lowerStepIssued = false;  // reset by UNSTOW; STOW requires a LOWER command
 bool seqSel[NUM_SERVOS];
 unsigned long seqPhaseStart = 0;
 float coxaHold[NUM_SERVOS];     // COXA_HOLD_ANGLE for every servo (only coxas use it)
@@ -598,6 +612,7 @@ void startUNSTOW(const char* sel) {
     Serial.println(F("A sequence is already running."));
     return;
   }
+  lowerStepIssued = false;  // a new deployment requires a fresh manual lowering step
   Serial.println(F("UNSTOW: switching on at STOW pose (legs must be folded)."));
   engage(sel, OP_UNSTOW);
 }
@@ -606,13 +621,80 @@ void UNSTOWLegs() {
   startUNSTOW("all");
 }
 
+bool anyLegJointMoving() {
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (!isJoint(i, "coxa") && moving[i]) return true;
+  }
+  return false;
+}
+
 void startStow(const char* sel) {
   if (seqPhase != SEQ_IDLE) {
     Serial.println(F("A sequence is already running."));
     return;
   }
-  Serial.println(F("Stow: switching on at UNSTOW pose (robot must be standing)."));
+  if (!lowerStepIssued) {
+    Serial.println(F("STOW ignored: first issue LOWER <degrees> to lower the body with the coxas held at 90 degrees."));
+    return;
+  }
+  if (anyLegJointMoving()) {
+    Serial.println(F("STOW ignored: wait for the LOWER movement to finish before issuing STOW."));
+    return;
+  }
+  Serial.println(F("STOW: lowering step verified; keeping coxas at 90 while completing the stow sequence."));
   engage(sel, OP_STOW);
+}
+
+// Move all femur and tibia joints a limited increment toward their own stow
+// angles. This is intentionally not mirrored: each leg uses its configured
+// destination. Coxas are checked but never commanded by this function.
+void lowerBody(float stepDeg) {
+  if (seqPhase != SEQ_IDLE) {
+    Serial.println(F("LOWER rejected: a sequence is already running."));
+    return;
+  }
+
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (!active[i]) {
+      Serial.println(F("LOWER rejected: all servos must be active. Run UNSTOW first."));
+      return;
+    }
+    if (isJoint(i, "coxa") &&
+        fabs((currentAngle[i] + trimNow[i]) - COXA_HOLD_ANGLE) > COXA_TOLERANCE) {
+      Serial.println(F("LOWER rejected: every coxa must be at 90 degrees. Align the coxas before lowering."));
+      return;
+    }
+  }
+
+  bool want[NUM_SERVOS];
+  float dest[NUM_SERVOS];
+  bool hasTravel = false;
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    want[i] = false;
+    dest[i] = currentAngle[i];
+    if (isJoint(i, "coxa")) continue;
+
+    float stow = STOWAngles[i];
+    float remaining = stow - currentAngle[i];
+    if (fabs(remaining) < 0.05f) continue;
+    float amount = (fabs(remaining) < stepDeg) ? fabs(remaining) : stepDeg;
+    dest[i] = currentAngle[i] + ((remaining > 0.0f) ? amount : -amount);
+    want[i] = true;
+    hasTravel = true;
+  }
+
+  if (hasTravel) {
+    planMoves(want, dest, LOWER_SPEED);
+    lowerStepIssued = true;
+    Serial.print(F("LOWER: femur and tibia joints moving "));
+    Serial.print(stepDeg, 1);
+    Serial.println(F(" degrees toward their stow angles. Coxas remain at 90 degrees."));
+  } else {
+    // The joints are already at their configured stow angles; still require
+    // this explicit operator action before STOW can proceed.
+    lowerStepIssued = true;
+    Serial.println(F("LOWER: femur and tibia are already at their configured stow angles. Coxas remain at 90 degrees."));
+  }
 }
 
 void stowLegs() {
@@ -624,7 +706,8 @@ void startTest() {
     Serial.println(F("A sequence is already running."));
     return;
   }
-  Serial.println(F("TEST: UNSTOW, hold, then STOW. Legs must be folded to start."));
+  lowerStepIssued = false;
+  Serial.println(F("TEST: UNSTOW and hold for inspection. Legs must be folded to start."));
   testMode = true;
   Serial.println(F("UNSTOW: switching on at STOW pose."));
   engage("all", OP_UNSTOW);
@@ -633,6 +716,7 @@ void startTest() {
 void finishSequence(const char* label) {
   seqPhase = SEQ_IDLE;
   testMode = false;
+  if (strcmp(label, "Stow") == 0) lowerStepIssued = false;
   Serial.print(label);
   Serial.println(F(" complete."));
   for (uint8_t i = 0; i < NUM_SERVOS; i++) if (seqSel[i]) printServo(i);
@@ -669,9 +753,9 @@ void updateSequence() {
 
     case SEQ_TEST_HOLD:
       if (now - seqPhaseStart < TEST_HOLD_MS) return;
-      // Servos are still holding the UNSTOW pose, so go straight into the stow
-      planJoints(COXA_BIT, COXA_STOW_SPEED, coxaHold);
-      seqPhase = SEQ_STOW_ALIGN;
+      // Do not automatically stow: ground clearance must be checked manually.
+      finishSequence("TEST UNSTOW");
+      Serial.println(F("Inspect ground clearance, then use LOWER <degrees> (repeat as needed) followed by STOW."));
       break;
 
     case SEQ_STOW_ALIGN:
@@ -723,6 +807,7 @@ void handleCommand(char* line) {
   if (!b && strcasecmp(a, "save") == 0) { saveTrims(); return; }
 
   if (!b && strcasecmp(a, "stop") == 0) {
+    lowerStepIssued = false;
     seqPhase = SEQ_IDLE;
     testMode = false;
     smoothStop();
@@ -737,6 +822,15 @@ void handleCommand(char* line) {
     if (!b) { UNSTOWLegs(); return; }                       // UNSTOW = everything
     if (!isTarget(b)) { Serial.println(F("Usage: UNSTOW [target]")); return; }
     startUNSTOW(b);                                         // UNSTOW FRONT_LEFT_coxa, etc.
+    return;
+  }
+
+  if (strcasecmp(a, "lower") == 0) {
+    if (!b || c || !parseNumber(b, value) || value <= 0.0f || value > LOWER_MAX_STEP) {
+      Serial.println(F("Usage: LOWER <degrees> (0..20, positive step toward stow)"));
+      return;
+    }
+    lowerBody(value);
     return;
   }
 
@@ -766,6 +860,7 @@ void handleCommand(char* line) {
   }
 
   if (strcasecmp(a, "off") == 0) {
+    lowerStepIssued = false;
     const char* sel = b ? b : "all";
     if (busy) {                      // abort: release everything
       sel = "all";
@@ -819,6 +914,7 @@ void handleCommand(char* line) {
     Serial.println(a);
     return;
   }
+  lowerStepIssued = false;  // manual pose changes require a fresh LOWER before STOW
   bool relative = b && (b[0] == '+' || b[0] == '-');
   if (c || !parseNumber(b, value) || (!relative && value > 180)) {
     Serial.println(F("Usage: <target> <0..180 | +n | -n>"));
