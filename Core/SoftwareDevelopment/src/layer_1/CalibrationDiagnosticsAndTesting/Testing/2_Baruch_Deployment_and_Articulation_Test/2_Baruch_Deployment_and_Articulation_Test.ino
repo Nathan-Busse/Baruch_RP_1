@@ -69,7 +69,12 @@
 #define COXA_STOW_SPEED   35.0f  // average deg/s for coxa moves of STOW
 #define COXA_HOLD_ANGLE   90.0f  // coxa stays here while the body jacks down
 #define TEST_HOLD_MS      4000   // standing pause between UNSTOW and STOW in TEST
-#define RELEASE_AFTER_STOW 0     // 1 = release servos once stowed, 0 = keep holding
+#define RELEASE_AFTER_STOW 1     // 1 = release servos once stowed (saves power)
+#define COXA_SLEEP_MS      3000  // idle time before coxa servos are switched off, 0 = never
+
+#define PCA_ADDR          0x40   // I2C address of the servo driver
+#define I2C_CHECK_MS      1000   // how often the driver is checked
+#define I2C_TIMEOUT_US    3000   // gives up on a stuck bus instead of freezing
 
 #define MIN_MOVE_MS       150    // shortest allowed move, so tiny moves are never a snap
 #define STOP_MS           300    // time the stop command takes to brake smoothly
@@ -238,7 +243,7 @@
 #if defined(ESP32) || defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
   #define EEPROM_NEEDS_COMMIT
 #endif
-BaruchServo pwm1 = BaruchServo(0x40);
+BaruchServo pwm1 = BaruchServo(PCA_ADDR);
 
 // ---------- SERVO TABLE ----------
 struct ServoMapping {
@@ -498,6 +503,7 @@ void printHelp() {
   Serial.println(F("  trim <target> <n>   set trim (eased in)"));
   Serial.println(F("  speed <deg/s>       manual move speed, 0 = instant"));
   Serial.println(F("  zero <target>       current position becomes 90"));
+  Serial.println(F("  i2c                 scan the I2C bus and check the servo driver"));
   Serial.println(F("  save | reset | list | help"));
 }
 
@@ -979,7 +985,104 @@ void updateTurn() {
   turnGoTo(turnRow++, false);
 }
 
+// ---------- Power saving ----------
+// Coxa shafts are vertical, so they carry no weight while Baruch stands still.
+// Their signal is switched off when idle and restored before the next command.
+bool coxaAsleep = false;
+unsigned long lastBusyMs = 0;
+
+void wakeCoxas() {
+  lastBusyMs = millis();
+  if (!coxaAsleep) return;
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (active[i] && isJoint(i, "coxa")) writeServo(i);
+  }
+  coxaAsleep = false;
+}
+
+void updatePowerSave() {
+  if (COXA_SLEEP_MS == 0) return;
+  if (seqPhase != SEQ_IDLE || turnActive || anyServoMoving()) {
+    lastBusyMs = millis();
+    return;
+  }
+  if (coxaAsleep || millis() - lastBusyMs < COXA_SLEEP_MS) return;
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (active[i] && isJoint(i, "coxa")) servoMap[i].pwm->setPWM(servoMap[i].channel, 0, 4096);
+  }
+  coxaAsleep = true;
+}
+
+// ---------- I2C checker ----------
+bool pcaOk = false;                 // is the servo driver answering?
+unsigned long lastI2cCheck = 0;
+uint8_t i2cMisses = 0;
+
+bool i2cPresent(uint8_t address) {
+  Wire.beginTransmission(address);
+  return Wire.endTransmission() == 0;
+}
+
+void i2cTimeoutOn() {
+#if defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(I2C_TIMEOUT_US, true);
+#endif
+}
+
+// List every device on the bus
+void i2cScan() {
+  Serial.println(F("I2C scan:"));
+  uint8_t found = 0;
+  for (uint8_t a = 1; a < 127; a++) {
+    if (!i2cPresent(a)) continue;
+    found++;
+    Serial.print(F("  0x"));
+    if (a < 16) Serial.print('0');
+    Serial.print(a, HEX);
+    if (a == PCA_ADDR) Serial.print(F("  servo driver (PCA9685)"));
+    if (a == 0x70) Serial.print(F("  PCA9685 all-call (normal)"));
+    Serial.println();
+  }
+  if (found == 0) Serial.println(F("  nothing found: check SDA (A4), SCL (A5), VCC and GND."));
+  if (i2cPresent(PCA_ADDR)) Serial.println(F("Servo driver OK."));
+  else Serial.println(F("Servo driver NOT found."));
+}
+
+// Stop everything the sketch is doing with the servos
+void i2cLost() {
+  pcaOk = false;
+  seqPhase = SEQ_IDLE;
+  testMode = false;
+  turnActive = false;
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) releaseServo(i);
+  coxaAsleep = false;
+  Serial.println(F("I2C ERROR: servo driver not answering. Movement stopped. Check wiring and power."));
+}
+
+void i2cFound() {
+  pwm1.begin();
+  pwm1.setPWMFreq(SERVO_FREQ);
+  Wire.setClock(400000);
+  i2cTimeoutOn();
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) releaseServo(i);
+  pcaOk = true;
+  Serial.println(F("I2C: servo driver found. Servos are OFF. Fold the legs, then send UNSTOW."));
+}
+
+void updateI2cCheck() {
+  if (millis() - lastI2cCheck < I2C_CHECK_MS) return;
+  lastI2cCheck = millis();
+  bool ok = i2cPresent(PCA_ADDR);
+  if (ok) {
+    i2cMisses = 0;
+    if (!pcaOk) i2cFound();
+  } else if (pcaOk && ++i2cMisses >= 3) {   // one missed reply is not a fault
+    i2cLost();
+  }
+}
+
 void handleCommand(char* line) {
+  wakeCoxas();
   char* a = strtok(line, " \t");
   char* b = strtok(NULL, " \t");
   char* c = strtok(NULL, " \t");
@@ -989,6 +1092,12 @@ void handleCommand(char* line) {
     return;
   }
   float value;
+
+  if (!b && strcasecmp(a, "i2c") == 0) { i2cScan(); return; }
+  if (!pcaOk && strcasecmp(a, "help") != 0 && strcasecmp(a, "list") != 0) {
+    Serial.println(F("Blocked: servo driver not found. Send i2c to check the bus."));
+    return;
+  }
 
   // While a sequence runs, only stop, off, list and help are accepted
   bool busy = (seqPhase != SEQ_IDLE) || turnActive;
@@ -1218,7 +1327,10 @@ void setup() {
   pwm1.begin();
   pwm1.setPWMFreq(SERVO_FREQ);
   Wire.setClock(400000);   // faster I2C so all motors update well inside one 20 ms frame
+  i2cTimeoutOn();
   delay(10);
+  pcaOk = i2cPresent(PCA_ADDR);
+  i2cScan();
 
   for (uint8_t i = 0; i < NUM_SERVOS; i++) coxaHold[i] = COXA_HOLD_ANGLE;
 
@@ -1249,15 +1361,17 @@ void setup() {
 }
 
 void loop() {
+  updateI2cCheck();
   readSerial();
   updateMotion();
   updateSequence();
   updateTurn();
+  updatePowerSave();
 
   // Run AUTO_RUN once the off period ends (only with no serial monitor)
   if (!autoRunDone && millis() - bootTime >= SERVO_OFF_TIMER) {
     autoRunDone = true;
-    if (autoRun) {
+    if (autoRun && pcaOk) {
 #if AUTO_RUN == 1
       UNSTOWLegs();
 #elif AUTO_RUN == 2
